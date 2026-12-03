@@ -1,0 +1,111 @@
+-- egt_can_receiver.lua
+-- Complete Lua script to receive 8-channel EGT data via CAN from Pazi88 board
+--
+-- Protocol: rusEFI Generic CAN EGT format (BASE ID + 9)
+-- Frame: 8 bytes, 1 byte per channel, big-endian, scaling = raw × 5 °C
+-- Default CAN ID: 0x209 (521 decimal) when base = 0x200
+--
+-- Usage:
+-- 1. Load this script in the rusEFI tuner console (Lua Scripting tab)
+-- 2. Enable "CAN read enabled" in rusEFI CAN settings
+-- 3. Ensure Pazi88 transmits on the same CAN bus
+--
+-- IMPORTANT: Do NOT configure physical EGT inputs for EGT1-EGT8 in TunerStudio
+--            or you'll get "sensor already registered" conflicts.
+
+--------------------------------------------------------------------
+-- Configuration
+--------------------------------------------------------------------
+local EGT_CAN_ID        = 0x209    -- verboseCanBaseAddress (default 0x200) + 9
+local EGT_TRANSMIT_HZ   = 10       -- expected transmit period in Hz
+local EGT_TIMEOUT_MS    = 600      -- sensor timeout in ms (should be > 1000/EGT_TRANSMIT_HZ)
+local DEBUG             = false    -- set true to see debug output
+
+--------------------------------------------------------------------
+-- Initialize subscription
+--------------------------------------------------------------------
+-- Subscribe to the EGT CAN frame
+canRxAdd(EGT_CAN_ID)
+
+-- Create sensor objects that will receive the CAN data
+-- These use Sensor.new() to create software sensors that can be driven by Lua
+local egtSensors = {}
+for i = 1, 8 do
+    egtSensors[i] = Sensor.new("EGT" .. i)
+    egtSensors[i]:setTimeout(EGT_TIMEOUT_MS)
+end
+
+--------------------------------------------------------------------
+-- Main receive handler - called for each matching CAN frame
+--------------------------------------------------------------------
+function onCanRx(bus, id, dlc, data)
+    -- Guard: only process our EGT frame with correct DLC
+    if id ~= EGT_CAN_ID then return end
+    if dlc ~= 8 then
+        if DEBUG then print("EGT: unexpected DLC=" .. dlc) end
+        return
+    end
+    
+    -- Parse all 8 EGT channels
+    -- rusEFI format: 1 byte per channel, Big-endian, raw × 5 = °C
+    local prevValues = {}
+    for i = 1, 8 do
+        local raw = data[i]                    -- byte 0 = EGT1, byte 7 = EGT8
+        local degC = raw * 5                     -- scaling from DBC: (5,0) factor
+        
+        -- Store previous for delta calculation
+        prevValues[i] = egtSensors[i]:get()
+        
+        -- Update sensor value
+        egtSensors[i]:set(degC)
+        
+        -- Safety: detect unrealistic high temps (potential sensor short/open)
+        if degC > 1200 then
+            print("EGT" .. i .. " WARNING: extreme value " .. degC .. "°C")
+        end
+    end
+    
+    -- Debug output (optional - disable in production)
+    if DEBUG then
+        local delta = ""
+        for i = 1, 8 do
+            local prev = prevValues[i]
+            local curr = egtSensors[i]:get()
+            if prev > 0 then
+                delta = delta .. string.format("EGT%d: %d°C (Δ%d) ", i, curr, curr - prev)
+            else
+                delta = delta .. string.format("EGT%d: %d°C ", i, curr)
+            end
+        end
+        print(delta)
+    end
+end
+
+--------------------------------------------------------------------
+-- On-start confirmation
+--------------------------------------------------------------------
+print(string.format("EGT CAN receiver: listening for CAN ID 0x%03X (%d)", EGT_CAN_ID, EGT_CAN_ID))
+print(string.format("  EGT1-8: byte[0-7] × 5 = °C"))
+print("  Sensors EGT1-EGT8 will be updated each CAN frame")
+
+--------------------------------------------------------------------
+-- Optional: Periodic status print (every 5 seconds)
+--------------------------------------------------------------------
+local statusCounter = 0
+function onTick()
+    statusCounter = statusCounter + 1
+    if statusCounter >= 5000 / EGT_TRANSMIT_HZ then  -- assuming ~100 Hz tick rate
+        -- Print status every N seconds
+        local allValid = true
+        for i = 1, 8 do
+            if egtSensors[i]:get() == 0 then
+                allValid = false
+                break
+            end
+        end
+        if DEBUG then
+            print(string.format("EGT status: %s", allValid and "OK" or "NO DATA"))
+        end
+        statusCounter = 0
+    end
+end
