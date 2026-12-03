@@ -1,0 +1,177 @@
+-- egt_can_receiver_c8.lua
+-- rusEFI Lua receiver for the 8xEGT_C8 board (Rev 1.2, STM32F103C8T6)
+--
+-- Wire format (fixed, 500 kbps):
+--   0x20A  10 Hz  EGT1-4: four 16-bit little-endian values, whole degC
+--   0x20B  10 Hz  EGT5-8: same layout
+--   0x20C   1 Hz  status: present/ok/open/shortGnd/shortVcc/spi masks,
+--                 version, flags (optional, CAN_STATUS_ENABLE in config.h)
+--
+-- Channel values on the wire:
+--   0      MAX31855 not installed
+--   2000   thermocouple shorted to VCC
+--   3000   thermocouple shorted to GND
+--   4000   open thermocouple
+--   5000   SPI / unknown fault
+--
+-- This script publishes EGT1..EGT8 and marks a channel invalid (no reading)
+-- when it is absent or faulted, instead of passing the sentinels to the ECU
+-- as temperatures. A channel that stops sending is invalidated by the
+-- Sensor timeout.
+--
+-- Usage:
+--   1. Set the ECU CAN bus to 500 kbps.
+--   2. Paste this into the rusEFI Lua script field.
+--   3. Do NOT configure physical EGT1..EGT8 inputs in the tune;
+--      Sensor.new() aborts the script if the ECU already registered one.
+
+local EGT_ID_1_4        = 0x20A
+local EGT_ID_5_8        = 0x20B
+local EGT_ID_STATUS     = 0x20C
+
+local EGT_TIMEOUT_MS    = 600     -- > 1000 / 10 Hz
+local STATUS_TIMEOUT_MS = 3000    -- status frame is 1 Hz
+local CHANNEL_COUNT     = 8
+
+-- Anything at or above this cannot be a real K-type temperature.
+local EGT_FAULT_MIN     = 2000
+
+local DEBUG             = false   -- set true for transition logging
+
+----------------------------------------------------------------------------
+-- Sensors
+----------------------------------------------------------------------------
+local sensors = {}
+for i = 1, CHANNEL_COUNT do
+    sensors[i] = Sensor.new("EGT" .. i)
+    sensors[i]:setTimeout(EGT_TIMEOUT_MS)
+end
+
+-- Cached status. Until a status frame arrives we do not know which channels
+-- are really installed, so a zero temperature is treated as absent.
+local statusValid = false
+local presentMask = 0
+local okMask      = 0
+local statusTimer = Timer.new()
+
+-- Last published state per channel, used only to avoid console spam.
+local lastState = {}
+for i = 1, CHANNEL_COUNT do
+    lastState[i] = ""
+end
+
+----------------------------------------------------------------------------
+-- Helpers
+----------------------------------------------------------------------------
+local function bitSet(mask, ch)
+    -- ch is 1-based; the firmware uses bit 0 for EGT1.
+    return (mask & (1 << (ch - 1))) ~= 0
+end
+
+local function publishInvalid(ch, reason)
+    sensors[ch]:invalidate()
+    if DEBUG and lastState[ch] ~= reason then
+        print("EGT" .. ch .. ": no reading (" .. reason .. ")")
+        lastState[ch] = reason
+    end
+end
+
+local function publishTemperature(ch, value)
+    if value >= EGT_FAULT_MIN then
+        publishInvalid(ch, "fault " .. value)
+        return
+    end
+
+    -- 0 means "no MAX31855 installed" on the wire, but it is also a legal
+    -- clamped reading. Once a status frame has arrived, its present/ok masks
+    -- tell the two cases apart.
+    if value == 0 then
+        if statusValid and bitSet(presentMask, ch) and bitSet(okMask, ch) then
+            sensors[ch]:set(0)
+        else
+            publishInvalid(ch, "absent")
+        end
+        return
+    end
+
+    sensors[ch]:set(value)
+    if DEBUG and lastState[ch] ~= "" then
+        print("EGT" .. ch .. ": " .. value .. " C")
+        lastState[ch] = ""
+    end
+end
+
+----------------------------------------------------------------------------
+-- Frame handlers
+----------------------------------------------------------------------------
+local function handleTemperatureFrame(firstChannel, data, dlc)
+    if dlc ~= 8 then return end
+
+    for n = 0, 3 do
+        local low   = data[1 + 2 * n]
+        local high  = data[2 + 2 * n]
+        publishTemperature(firstChannel + n, low + high * 256)
+    end
+end
+
+local function handleStatusFrame(data, dlc)
+    if dlc ~= 8 then return end
+
+    presentMask = data[1]
+    okMask      = data[2]
+    local openMask  = data[3]
+    local shortGnd  = data[4]
+    local shortVcc  = data[5]
+    local spiMask   = data[6]
+    local version   = data[7]
+    local flags     = data[8]
+
+    statusValid = true
+    statusTimer:reset()
+
+    if DEBUG then
+        print(string.format(
+            "EGT status: present=0x%02X ok=0x%02X fault=0x%02X v%d.%d flags=0x%02X",
+            presentMask, okMask, openMask | shortGnd | shortVcc | spiMask,
+            version >> 4, version & 0x0F, flags))
+    end
+
+    -- Drop absent/faulted channels immediately, even when the matching
+    -- temperature frame is not being transmitted at all.
+    for ch = 1, CHANNEL_COUNT do
+        if not bitSet(presentMask, ch) then
+            publishInvalid(ch, "absent")
+        elseif not bitSet(okMask, ch) then
+            publishInvalid(ch, "fault")
+        end
+    end
+end
+
+----------------------------------------------------------------------------
+-- Registration
+----------------------------------------------------------------------------
+function onCanRx(bus, id, dlc, data)
+    if id == EGT_ID_1_4 then
+        handleTemperatureFrame(1, data, dlc)
+    elseif id == EGT_ID_5_8 then
+        handleTemperatureFrame(5, data, dlc)
+    elseif id == EGT_ID_STATUS then
+        handleStatusFrame(data, dlc)
+    end
+end
+
+canRxAdd(EGT_ID_1_4)
+canRxAdd(EGT_ID_5_8)
+canRxAdd(EGT_ID_STATUS)
+
+function onTick()
+    -- The status frame is optional in the firmware. If it stops arriving,
+    -- fall back to sentinel-only detection.
+    if statusValid and statusTimer:getElapsedSeconds() * 1000 > STATUS_TIMEOUT_MS then
+        statusValid = false
+        if DEBUG then print("EGT: status frame timeout") end
+    end
+end
+
+print(string.format("EGT receiver: 0x%03X/0x%03X temperature, 0x%03X status",
+    EGT_ID_1_4, EGT_ID_5_8, EGT_ID_STATUS))
